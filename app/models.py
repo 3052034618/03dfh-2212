@@ -1,4 +1,5 @@
 import enum
+import json
 import uuid
 from datetime import datetime
 
@@ -10,6 +11,10 @@ from app.database import Base
 
 def _uuid_key():
     return uuid.uuid4().hex[:12]
+
+
+class RoutePointList(list):
+    pass
 
 
 class CargoType(str, enum.Enum):
@@ -55,8 +60,13 @@ class Waybill(Base):
     temp_zone_min: Mapped[float] = mapped_column(Float)
     temp_zone_max: Mapped[float] = mapped_column(Float)
     planned_route: Mapped[str] = mapped_column(Text)
+    route_points_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     loading_point: Mapped[str] = mapped_column(String(200))
+    loading_latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    loading_longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
     unloading_point: Mapped[str] = mapped_column(String(200))
+    unloading_latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    unloading_longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
     eta: Mapped[datetime] = mapped_column(DateTime)
     status: Mapped[WaybillStatus] = mapped_column(
         Enum(WaybillStatus), default=WaybillStatus.PENDING
@@ -67,6 +77,27 @@ class Waybill(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
     )
+
+    @property
+    def route_points(self) -> list[tuple[float, float]]:
+        if not self.route_points_json:
+            points = []
+            if (
+                self.loading_latitude is not None
+                and self.loading_longitude is not None
+            ):
+                points.append((self.loading_latitude, self.loading_longitude))
+            if (
+                self.unloading_latitude is not None
+                and self.unloading_longitude is not None
+            ):
+                points.append((self.unloading_latitude, self.unloading_longitude))
+            return points
+        try:
+            raw = json.loads(self.route_points_json)
+            return [(float(p["lat"]), float(p["lon"])) for p in raw]
+        except Exception:
+            return []
 
 
 class TelemetryRecord(Base):

@@ -13,7 +13,7 @@ from app.models import (
     Waybill,
     WaybillStatus,
 )
-from app.schemas import TelemetryUpload
+from app.schemas import TelemetryUpload, AlertSummary, WaybillOut
 
 
 def _haversine_km(lat1, lon1, lat2, lon2):
@@ -27,6 +27,37 @@ def _haversine_km(lat1, lon1, lat2, lon2):
         * math.sin(dlon / 2) ** 2
     )
     return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+
+def _point_to_segment_distance_km(
+    p_lat: float, p_lon: float, a_lat: float, a_lon: float, b_lat: float, b_lon: float
+) -> float:
+    dx = b_lon - a_lon
+    dy = b_lat - a_lat
+    if dx == 0 and dy == 0:
+        return _haversine_km(p_lat, p_lon, a_lat, a_lon)
+    t = ((p_lon - a_lon) * dx + (p_lat - a_lat) * dy) / (dx * dx + dy * dy)
+    t = max(0.0, min(1.0, t))
+    proj_lon = a_lon + t * dx
+    proj_lat = a_lat + t * dy
+    return _haversine_km(p_lat, p_lon, proj_lat, proj_lon)
+
+
+def _point_to_route_deviation_km(
+    p_lat: float, p_lon: float, route_points: list[tuple[float, float]]
+) -> float:
+    if not route_points:
+        return 0.0
+    if len(route_points) == 1:
+        return _haversine_km(p_lat, p_lon, route_points[0][0], route_points[0][1])
+    min_dist = float("inf")
+    for i in range(len(route_points) - 1):
+        a_lat, a_lon = route_points[i]
+        b_lat, b_lon = route_points[i + 1]
+        dist = _point_to_segment_distance_km(p_lat, p_lon, a_lat, a_lon, b_lat, b_lon)
+        if dist < min_dist:
+            min_dist = dist
+    return min_dist
 
 
 def _get_active_waybills(license_plate: str, db: Session) -> list[Waybill]:
@@ -64,6 +95,7 @@ def _check_continuous_overtemp(
 ) -> tuple[bool, float]:
     effective_limit = temp_zone_max + threshold.max_temp_offset
     streak_start = None
+    last_over = None
     for r in recent:
         if r.compartment_temp > effective_limit:
             if streak_start is None:
@@ -71,7 +103,8 @@ def _check_continuous_overtemp(
             last_over = r.timestamp
         else:
             streak_start = None
-    if streak_start is None:
+            last_over = None
+    if streak_start is None or last_over is None:
         return False, 0.0
     duration = (last_over - streak_start).total_seconds()
     return duration >= threshold.continuous_overtemp_seconds, duration
@@ -99,29 +132,33 @@ def _check_rapid_heating(
     return max_rate >= threshold.max_heat_rate_per_min, max_rate
 
 
-def _check_detour(
-    recent: list[TelemetryRecord], threshold: ThresholdRule
+def _check_detour_against_plan(
+    waybill: Waybill,
+    upload: TelemetryUpload,
+    recent: list[TelemetryRecord],
+    threshold: ThresholdRule,
 ) -> tuple[bool, float]:
+    route_points = waybill.route_points
+    if not route_points:
+        return False, 0.0
+
+    latest_lat, latest_lon = upload.latitude, upload.longitude
+    deviation = _point_to_route_deviation_km(latest_lat, latest_lon, route_points)
+    if deviation < threshold.detour_distance_km:
+        return False, deviation
+
     if len(recent) < 3:
-        return False, 0.0
-    total = 0.0
-    for i in range(1, len(recent)):
-        total += _haversine_km(
-            recent[i - 1].latitude,
-            recent[i - 1].longitude,
-            recent[i].latitude,
-            recent[i].longitude,
-        )
-    direct = _haversine_km(
-        recent[0].latitude,
-        recent[0].longitude,
-        recent[-1].latitude,
-        recent[-1].longitude,
-    )
-    if direct < 0.1:
-        return False, 0.0
-    detour = total - direct
-    return detour >= threshold.detour_distance_km, detour
+        return False, deviation
+
+    consistent_count = 0
+    for r in recent[-5:]:
+        d = _point_to_route_deviation_km(r.latitude, r.longitude, route_points)
+        if d >= threshold.detour_distance_km:
+            consistent_count += 1
+    if consistent_count < 2:
+        return False, deviation
+
+    return True, deviation
 
 
 def _check_traffic_jam(
@@ -137,13 +174,13 @@ def _check_traffic_jam(
                 stopped_start = r.timestamp
             stopped_end = r.timestamp
         else:
-            if stopped_start is not None:
+            if stopped_start is not None and stopped_end is not None:
                 dur = (stopped_end - stopped_start).total_seconds()
                 if dur >= threshold.stop_duration_seconds:
                     return True, dur
             stopped_start = None
             stopped_end = None
-    if stopped_start is not None:
+    if stopped_start is not None and stopped_end is not None:
         dur = (stopped_end - stopped_start).total_seconds()
         if dur >= threshold.stop_duration_seconds:
             return True, dur
@@ -187,6 +224,8 @@ def _make_alert(
     action: str,
     temp: float,
     detail: str | None,
+    lat: float | None,
+    lon: float | None,
     db: Session,
 ) -> AlertRecord:
     alert = AlertRecord(
@@ -197,6 +236,8 @@ def _make_alert(
         suggested_action=action,
         temp_reading=temp,
         temp_zone_max=waybill.temp_zone_max,
+        latitude=lat,
+        longitude=lon,
         detail=detail,
     )
     db.add(alert)
@@ -229,10 +270,11 @@ _SUGGESTED_ACTIONS = {
 }
 
 
-def evaluate_telemetry(upload: TelemetryUpload, db: Session):
+def evaluate_telemetry(upload: TelemetryUpload, db: Session) -> list[AlertSummary]:
+    generated_alerts: list[AlertSummary] = []
     waybills = _get_active_waybills(upload.license_plate, db)
     if not waybills:
-        return
+        return generated_alerts
 
     for wb in waybills:
         threshold = _get_threshold(wb.cargo_type, db)
@@ -241,8 +283,6 @@ def evaluate_telemetry(upload: TelemetryUpload, db: Session):
 
         effective_limit = wb.temp_zone_max + threshold.max_temp_offset
         is_overtemp = upload.compartment_temp > effective_limit
-        if not is_overtemp:
-            continue
 
         lookback = max(
             threshold.continuous_overtemp_seconds,
@@ -255,11 +295,13 @@ def evaluate_telemetry(upload: TelemetryUpload, db: Session):
             recent, wb.temp_zone_max, threshold
         )
         rapid_heat, heat_rate = _check_rapid_heating(recent, threshold)
-        detour, detour_km = _check_detour(recent, threshold)
+        detour, detour_km = _check_detour_against_plan(wb, upload, recent, threshold)
         jam, jam_dur = _check_traffic_jam(recent, threshold)
         door, door_count = _check_frequent_door(recent, threshold)
 
-        if not any([cont_overtemp, rapid_heat, detour, jam, door]):
+        triggered = [cont_overtemp, rapid_heat, detour, jam, door]
+
+        if is_overtemp and not any(triggered):
             cutoff = datetime.utcnow() - timedelta(
                 seconds=settings.TEMP_BUFFER_WINDOW_SECONDS
             )
@@ -273,17 +315,29 @@ def evaluate_telemetry(upload: TelemetryUpload, db: Session):
                 )
                 .first()
             )
-            if existing:
-                continue
-            _make_alert(
-                wb,
-                AlertLevel.INFO,
-                RiskCause.SHORT_FLUCTUATION,
-                _SUGGESTED_ACTIONS[RiskCause.SHORT_FLUCTUATION],
-                upload.compartment_temp,
-                f"温度短暂波动至{upload.compartment_temp}°C，超过上限{wb.temp_zone_max}°C",
-                db,
-            )
+            if not existing:
+                alert = _make_alert(
+                    wb,
+                    AlertLevel.INFO,
+                    RiskCause.SHORT_FLUCTUATION,
+                    _SUGGESTED_ACTIONS[RiskCause.SHORT_FLUCTUATION],
+                    upload.compartment_temp,
+                    f"温度短暂波动至{upload.compartment_temp}°C，超过上限{wb.temp_zone_max}°C",
+                    upload.latitude,
+                    upload.longitude,
+                    db,
+                )
+                generated_alerts.append(
+                    AlertSummary.model_validate(
+                        {
+                            **alert.__dict__,
+                            "affected_waybill": WaybillOut.model_validate(wb),
+                        }
+                    )
+                )
+            continue
+
+        if not any(triggered):
             continue
 
         causes = []
@@ -296,7 +350,9 @@ def evaluate_telemetry(upload: TelemetryUpload, db: Session):
                 (RiskCause.RAPID_HEATING, heat_rate, f"升温速率{heat_rate:.2f}°C/min")
             )
         if detour:
-            causes.append((RiskCause.DETOUR, detour_km, f"绕路距离{detour_km:.1f}km"))
+            causes.append(
+                (RiskCause.DETOUR, detour_km, f"偏离计划路线{detour_km:.1f}km")
+            )
         if jam:
             causes.append(
                 (RiskCause.TRAFFIC_JAM, jam_dur, f"堵车停留{jam_dur:.0f}秒")
@@ -306,6 +362,9 @@ def evaluate_telemetry(upload: TelemetryUpload, db: Session):
                 (RiskCause.FREQUENT_DOOR, door_count, f"检测到{door_count}次疑似开门")
             )
 
+        if not causes:
+            continue
+
         primary_cause, primary_val, detail_text = causes[0]
         level = _determine_alert_level(primary_cause, primary_val, threshold)
 
@@ -314,7 +373,7 @@ def evaluate_telemetry(upload: TelemetryUpload, db: Session):
             detail_text = detail_text + "，叠加风险：" + extra
 
         recent_minutes = 300
-        recent_alerts = (
+        recent_alerts_count = (
             db.query(AlertRecord)
             .filter(
                 AlertRecord.license_plate == upload.license_plate,
@@ -325,15 +384,27 @@ def evaluate_telemetry(upload: TelemetryUpload, db: Session):
             )
             .count()
         )
-        if recent_alerts > 2:
+        if recent_alerts_count > 2:
             level = AlertLevel.CRITICAL
 
-        _make_alert(
+        alert = _make_alert(
             wb,
             level,
             primary_cause,
             _SUGGESTED_ACTIONS[primary_cause],
             upload.compartment_temp,
             detail_text,
+            upload.latitude,
+            upload.longitude,
             db,
         )
+        generated_alerts.append(
+            AlertSummary.model_validate(
+                {
+                    **alert.__dict__,
+                    "affected_waybill": WaybillOut.model_validate(wb),
+                }
+            )
+        )
+
+    return generated_alerts

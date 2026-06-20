@@ -1,8 +1,14 @@
 from datetime import datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.models import AlertLevel, CargoType, DistributionChannel, RiskCause, WaybillStatus
+
+
+class RoutePoint(BaseModel):
+    lat: float
+    lon: float
+    name: str | None = None
 
 
 class WaybillCreate(BaseModel):
@@ -11,8 +17,13 @@ class WaybillCreate(BaseModel):
     temp_zone_min: float
     temp_zone_max: float
     planned_route: str
+    route_points: list[RoutePoint] | None = None
     loading_point: str = Field(..., max_length=200)
+    loading_latitude: float | None = None
+    loading_longitude: float | None = None
     unloading_point: str = Field(..., max_length=200)
+    unloading_latitude: float | None = None
+    unloading_longitude: float | None = None
     eta: datetime
 
 
@@ -24,7 +35,11 @@ class WaybillOut(BaseModel):
     temp_zone_max: float
     planned_route: str
     loading_point: str
+    loading_latitude: float | None
+    loading_longitude: float | None
     unloading_point: str
+    unloading_latitude: float | None
+    unloading_longitude: float | None
     eta: datetime
     status: WaybillStatus
     created_at: datetime
@@ -53,6 +68,29 @@ class TelemetryOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class AlertSummary(BaseModel):
+    id: str
+    waybill_id: str
+    alert_level: AlertLevel
+    risk_cause: RiskCause
+    suggested_action: str
+    temp_reading: float
+    temp_zone_max: float
+    latitude: float | None
+    longitude: float | None
+    detail: str | None
+    created_at: datetime
+    affected_waybill: WaybillOut | None = None
+
+    model_config = {"from_attributes": True}
+
+
+class TelemetryUploadResponse(BaseModel):
+    telemetry: TelemetryOut
+    has_alert: bool
+    alerts: list[AlertSummary]
+
+
 class ThresholdRuleCreate(BaseModel):
     cargo_type: CargoType
     max_temp_offset: float = Field(2.0, description="允许超出温区上限的偏移量(°C)")
@@ -62,6 +100,16 @@ class ThresholdRuleCreate(BaseModel):
     stop_duration_seconds: int = Field(600, description="停车时长阈值(秒)")
     door_event_count_threshold: int = Field(3, description="开门事件次数阈值")
     door_event_window_seconds: int = Field(1800, description="开门事件统计窗口(秒)")
+
+
+class ThresholdRuleUpdate(BaseModel):
+    max_temp_offset: float | None = Field(None, description="允许超出温区上限的偏移量(°C)")
+    continuous_overtemp_seconds: int | None = Field(None, description="连续超温秒数阈值")
+    max_heat_rate_per_min: float | None = Field(None, description="升温速率阈值(°C/min)")
+    detour_distance_km: float | None = Field(None, description="绕路距离阈值(km)")
+    stop_duration_seconds: int | None = Field(None, description="停车时长阈值(秒)")
+    door_event_count_threshold: int | None = Field(None, description="开门事件次数阈值")
+    door_event_window_seconds: int | None = Field(None, description="开门事件统计窗口(秒)")
 
 
 class ThresholdRuleOut(BaseModel):
@@ -114,7 +162,12 @@ class AlertDistributionOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class AffectedWaybills(BaseModel):
+    current: WaybillOut | None = None
+    same_vehicle_in_transit: list[WaybillOut] = Field(default_factory=list)
+
+
 class AlertWithDistributionOut(BaseModel):
     alert: AlertOut
     distributions: list[AlertDistributionOut]
-    affected_waybills: list[WaybillOut]
+    affected_waybills: AffectedWaybills

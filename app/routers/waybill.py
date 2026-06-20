@@ -1,3 +1,4 @@
+import json
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -12,14 +13,25 @@ router = APIRouter(prefix="/waybills", tags=["运单管理"])
 
 @router.post("", response_model=WaybillOut, status_code=201)
 def create_waybill(body: WaybillCreate, db: Session = Depends(get_db)):
+    route_points_json = None
+    if body.route_points:
+        route_points_json = json.dumps(
+            [{"lat": p.lat, "lon": p.lon, "name": p.name} for p in body.route_points],
+            ensure_ascii=False,
+        )
     wb = Waybill(
         license_plate=body.license_plate,
         cargo_type=body.cargo_type,
         temp_zone_min=body.temp_zone_min,
         temp_zone_max=body.temp_zone_max,
         planned_route=body.planned_route,
+        route_points_json=route_points_json,
         loading_point=body.loading_point,
+        loading_latitude=body.loading_latitude,
+        loading_longitude=body.loading_longitude,
         unloading_point=body.unloading_point,
+        unloading_latitude=body.unloading_latitude,
+        unloading_longitude=body.unloading_longitude,
         eta=body.eta,
         status=WaybillStatus.PENDING,
     )

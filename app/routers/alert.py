@@ -4,8 +4,9 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import AlertDistribution, AlertRecord, Waybill
+from app.models import AlertDistribution, AlertRecord, Waybill, WaybillStatus
 from app.schemas import (
+    AffectedWaybills,
     AlertDistributeRequest,
     AlertDistributionOut,
     AlertOut,
@@ -60,17 +61,29 @@ def get_alert_detail(alert_id: str, db: Session = Depends(get_db)):
         .all()
     )
 
-    same_plate_waybills = (
+    current_waybill = (
+        db.query(Waybill).filter(Waybill.id == alert.waybill_id).first()
+    )
+
+    same_vehicle_in_transit = (
         db.query(Waybill)
-        .filter(Waybill.license_plate == alert.license_plate)
+        .filter(
+            Waybill.license_plate == alert.license_plate,
+            Waybill.status == WaybillStatus.IN_TRANSIT,
+            Waybill.id != alert.waybill_id,
+        )
         .all()
     )
-    affected = [wb for wb in same_plate_waybills if wb.id == alert.waybill_id or wb.status.value == "in_transit"]
 
     return AlertWithDistributionOut(
         alert=AlertOut.model_validate(alert),
         distributions=[AlertDistributionOut.model_validate(d) for d in distributions],
-        affected_waybills=[WaybillOut.model_validate(wb) for wb in affected],
+        affected_waybills=AffectedWaybills(
+            current=WaybillOut.model_validate(current_waybill) if current_waybill else None,
+            same_vehicle_in_transit=[
+                WaybillOut.model_validate(wb) for wb in same_vehicle_in_transit
+            ],
+        ),
     )
 
 
