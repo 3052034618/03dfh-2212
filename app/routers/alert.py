@@ -21,10 +21,14 @@ from app.schemas import (
     AlertDistributionOut,
     AlertOut,
     AlertProcessLogOut,
+    AlertProcessNoteAdd,
     AlertProcessUpdate,
     AlertWithDistributionOut,
     VehicleRiskOverview,
+    VehicleTodoDetail,
     VehicleTodoItem,
+    VehicleTodoStatusGroup,
+    VehicleTodoWaybillGroup,
     WaybillOut,
     WaybillRiskSummary,
 )
@@ -36,6 +40,22 @@ _LEVEL_RANK = {
     AlertLevel.WARNING: 2,
     AlertLevel.CRITICAL: 3,
 }
+
+_STATUS_GROUP_ORDER = [
+    ("unclosed", "未关闭预警"),
+    ("processing", "处理中预警"),
+    ("closed", "已关闭预警"),
+]
+
+_PROCESSING_STATUSES = {AlertProcessStatus.PROCESSING, AlertProcessStatus.ACKNOWLEDGED}
+
+
+def _classify_status(status: AlertProcessStatus) -> str:
+    if status == AlertProcessStatus.PENDING:
+        return "unclosed"
+    if status in _PROCESSING_STATUSES:
+        return "processing"
+    return "closed"
 
 
 @router.get("", response_model=list[AlertOut])
@@ -148,6 +168,38 @@ def update_alert_process(
     return alert
 
 
+@router.post("/{alert_id}/note", response_model=list[AlertProcessLogOut])
+def add_process_note(
+    alert_id: str, body: AlertProcessNoteAdd, db: Session = Depends(get_db)
+):
+    alert = db.query(AlertRecord).filter(AlertRecord.id == alert_id).first()
+    if not alert:
+        raise HTTPException(status_code=404, detail="预警记录不存在")
+
+    log = AlertProcessLog(
+        alert_id=alert_id,
+        from_status=alert.process_status,
+        to_status=alert.process_status,
+        note=body.process_note,
+        processed_by=body.processed_by,
+    )
+    db.add(log)
+
+    alert.process_note = body.process_note
+    alert.processed_by = body.processed_by
+    alert.processed_at = datetime.utcnow()
+    db.commit()
+    db.refresh(log)
+
+    logs = (
+        db.query(AlertProcessLog)
+        .filter(AlertProcessLog.alert_id == alert_id)
+        .order_by(AlertProcessLog.created_at.asc())
+        .all()
+    )
+    return [AlertProcessLogOut.model_validate(l) for l in logs]
+
+
 @router.post("/{alert_id}/distribute", response_model=list[AlertDistributionOut])
 def distribute_alert(alert_id: str, body: AlertDistributeRequest, db: Session = Depends(get_db)):
     alert = db.query(AlertRecord).filter(AlertRecord.id == alert_id).first()
@@ -246,32 +298,39 @@ def get_vehicle_todo(
     process_status: AlertProcessStatus | None = None,
     db: Session = Depends(get_db),
 ):
-    plate_set: set[str] | None = None
+    plate_to_alerts: dict[str, list[AlertRecord]] = {}
+    waybill_filter_plate_map: dict[str, str] = {}
 
     if waybill_id:
-        wbs = db.query(Waybill).filter(Waybill.id == waybill_id).all()
-        plate_set = {wb.license_plate for wb in wbs}
-        if not plate_set:
+        wb = db.query(Waybill).filter(Waybill.id == waybill_id).first()
+        if not wb:
             return []
-
-    alert_q = db.query(AlertRecord)
-    if license_plate:
-        alert_q = alert_q.filter(AlertRecord.license_plate == license_plate)
-    if plate_set is not None:
-        alert_q = alert_q.filter(AlertRecord.license_plate.in_(plate_set))
-    if alert_level:
-        alert_q = alert_q.filter(AlertRecord.alert_level == alert_level)
-    if process_status:
-        alert_q = alert_q.filter(AlertRecord.process_status == process_status)
-
-    matched_alerts = alert_q.order_by(AlertRecord.created_at.desc()).all()
-
-    vehicle_alerts: dict[str, list[AlertRecord]] = {}
-    for a in matched_alerts:
-        vehicle_alerts.setdefault(a.license_plate, []).append(a)
+        plate = wb.license_plate
+        alert_q = db.query(AlertRecord).filter(
+            AlertRecord.license_plate == plate,
+            AlertRecord.waybill_id == waybill_id,
+        )
+        if alert_level:
+            alert_q = alert_q.filter(AlertRecord.alert_level == alert_level)
+        if process_status:
+            alert_q = alert_q.filter(AlertRecord.process_status == process_status)
+        matched = alert_q.order_by(AlertRecord.created_at.desc()).all()
+        plate_to_alerts[plate] = matched
+        waybill_filter_plate_map[plate] = waybill_id
+    else:
+        alert_q = db.query(AlertRecord)
+        if license_plate:
+            alert_q = alert_q.filter(AlertRecord.license_plate == license_plate)
+        if alert_level:
+            alert_q = alert_q.filter(AlertRecord.alert_level == alert_level)
+        if process_status:
+            alert_q = alert_q.filter(AlertRecord.process_status == process_status)
+        matched = alert_q.order_by(AlertRecord.created_at.desc()).all()
+        for a in matched:
+            plate_to_alerts.setdefault(a.license_plate, []).append(a)
 
     results = []
-    for plate, alerts in vehicle_alerts.items():
+    for plate, alerts in plate_to_alerts.items():
         unclosed = [a for a in alerts if a.process_status != AlertProcessStatus.CLOSED]
 
         most_urgent = None
@@ -301,8 +360,80 @@ def get_vehicle_todo(
     return results
 
 
+@router.get("/todo/vehicle/{license_plate}/detail", response_model=VehicleTodoDetail)
+def get_vehicle_todo_detail(
+    license_plate: str,
+    waybill_id: str | None = None,
+    db: Session = Depends(get_db),
+):
+    alert_q = db.query(AlertRecord).filter(AlertRecord.license_plate == license_plate)
+    if waybill_id:
+        alert_q = alert_q.filter(AlertRecord.waybill_id == waybill_id)
+    all_alerts = alert_q.order_by(AlertRecord.created_at.desc()).all()
+
+    latest_telemetry = (
+        db.query(TelemetryRecord)
+        .filter(TelemetryRecord.license_plate == license_plate)
+        .order_by(TelemetryRecord.timestamp.desc())
+        .first()
+    )
+
+    grouped_by_status: dict[str, list[AlertRecord]] = {"unclosed": [], "processing": [], "closed": []}
+    for a in all_alerts:
+        grouped_by_status[_classify_status(a.process_status)].append(a)
+
+    def _build_group(group_key: str, group_title: str, alerts: list[AlertRecord]) -> VehicleTodoStatusGroup:
+        waybill_to_alerts: dict[str, list[AlertRecord]] = {}
+        for a in alerts:
+            waybill_to_alerts.setdefault(a.waybill_id, []).append(a)
+
+        waybill_groups = []
+        for wb_id, wb_alerts in waybill_to_alerts.items():
+            wb = db.query(Waybill).filter(Waybill.id == wb_id).first()
+            if not wb:
+                continue
+            highest = max(wb_alerts, key=lambda a: _LEVEL_RANK.get(a.alert_level, 0))
+            latest = wb_alerts[0]
+            waybill_groups.append(
+                VehicleTodoWaybillGroup(
+                    waybill=WaybillOut.model_validate(wb),
+                    alert_count=len(wb_alerts),
+                    highest_alert_level=highest.alert_level,
+                    latest_risk_cause=latest.risk_cause,
+                    latest_process_status=latest.process_status,
+                    alerts=[AlertOut.model_validate(a) for a in wb_alerts[:10]],
+                )
+            )
+
+        waybill_groups.sort(key=lambda x: _LEVEL_RANK.get(x.highest_alert_level or AlertLevel.INFO), reverse=True)
+        return VehicleTodoStatusGroup(
+            status_group=group_key,
+            status_title=group_title,
+            alert_count=len(alerts),
+            waybills=waybill_groups,
+        )
+
+    groups = [
+        _build_group(k, title, grouped_by_status[k]) for k, title in _STATUS_GROUP_ORDER if grouped_by_status[k]]
+
+    return VehicleTodoDetail(
+        license_plate=license_plate,
+        latest_temp=latest_telemetry.compartment_temp if latest_telemetry else None,
+        latest_temp_time=latest_telemetry.timestamp if latest_telemetry else None,
+        groups=groups,
+        unclosed_total=len(grouped_by_status["unclosed"]),
+        processing_total=len(grouped_by_status["processing"]),
+        closed_total=len(grouped_by_status["closed"]),
+    )
+
+
 @router.get("/summary/waybill/{waybill_id}", response_model=WaybillRiskSummary)
-def get_waybill_risk_summary(waybill_id: str, db: Session = Depends(get_db)):
+def get_waybill_risk_summary(
+    waybill_id: str,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
+    db: Session = Depends(get_db),
+):
     wb = db.query(Waybill).filter(Waybill.id == waybill_id).first()
     if not wb:
         raise HTTPException(status_code=404, detail="运单不存在")
@@ -327,13 +458,12 @@ def get_waybill_risk_summary(waybill_id: str, db: Session = Depends(get_db)):
         .scalar()
     )
 
-    latest_alerts = (
-        db.query(AlertRecord)
-        .filter(AlertRecord.waybill_id == waybill_id)
-        .order_by(AlertRecord.created_at.desc())
-        .limit(5)
-        .all()
-    )
+    alerts_q = db.query(AlertRecord).filter(AlertRecord.waybill_id == waybill_id)
+    if start_time:
+        alerts_q = alerts_q.filter(AlertRecord.created_at >= start_time)
+    if end_time:
+        alerts_q = alerts_q.filter(AlertRecord.created_at <= end_time)
+    latest_alerts = alerts_q.order_by(AlertRecord.created_at.desc()).limit(5).all()
 
     return WaybillRiskSummary(
         waybill_id=wb.id,

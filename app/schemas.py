@@ -185,6 +185,11 @@ class AlertProcessUpdate(BaseModel):
     processed_by: str | None = None
 
 
+class AlertProcessNoteAdd(BaseModel):
+    process_note: str
+    processed_by: str | None = None
+
+
 class AlertProcessLogOut(BaseModel):
     id: int
     alert_id: str
@@ -216,6 +221,32 @@ class VehicleTodoItem(BaseModel):
     latest_temp_time: datetime | None = None
     unclosed_alert_count: int
     most_urgent_alert: AlertOut | None = None
+
+
+class VehicleTodoWaybillGroup(BaseModel):
+    waybill: WaybillOut
+    alert_count: int
+    highest_alert_level: AlertLevel | None = None
+    latest_risk_cause: RiskCause | None = None
+    latest_process_status: AlertProcessStatus | None = None
+    alerts: list[AlertOut] = Field(default_factory=list)
+
+
+class VehicleTodoStatusGroup(BaseModel):
+    status_group: str
+    status_title: str
+    alert_count: int
+    waybills: list[VehicleTodoWaybillGroup] = Field(default_factory=list)
+
+
+class VehicleTodoDetail(BaseModel):
+    license_plate: str
+    latest_temp: float | None = None
+    latest_temp_time: datetime | None = None
+    groups: list[VehicleTodoStatusGroup] = Field(default_factory=list)
+    unclosed_total: int
+    processing_total: int
+    closed_total: int
 
 
 class WaybillRiskSummary(BaseModel):
