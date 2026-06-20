@@ -1,0 +1,120 @@
+from datetime import datetime
+
+from pydantic import BaseModel, Field
+
+from app.models import AlertLevel, CargoType, DistributionChannel, RiskCause, WaybillStatus
+
+
+class WaybillCreate(BaseModel):
+    license_plate: str = Field(..., max_length=20)
+    cargo_type: CargoType
+    temp_zone_min: float
+    temp_zone_max: float
+    planned_route: str
+    loading_point: str = Field(..., max_length=200)
+    unloading_point: str = Field(..., max_length=200)
+    eta: datetime
+
+
+class WaybillOut(BaseModel):
+    id: str
+    license_plate: str
+    cargo_type: CargoType
+    temp_zone_min: float
+    temp_zone_max: float
+    planned_route: str
+    loading_point: str
+    unloading_point: str
+    eta: datetime
+    status: WaybillStatus
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class TelemetryUpload(BaseModel):
+    license_plate: str = Field(..., max_length=20)
+    latitude: float
+    longitude: float
+    compartment_temp: float
+    speed_kmh: float = 0.0
+    timestamp: datetime
+
+
+class TelemetryOut(BaseModel):
+    id: int
+    license_plate: str
+    latitude: float
+    longitude: float
+    compartment_temp: float
+    speed_kmh: float
+    timestamp: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class ThresholdRuleCreate(BaseModel):
+    cargo_type: CargoType
+    max_temp_offset: float = Field(2.0, description="允许超出温区上限的偏移量(°C)")
+    continuous_overtemp_seconds: int = Field(300, description="连续超温秒数阈值")
+    max_heat_rate_per_min: float = Field(0.5, description="升温速率阈值(°C/min)")
+    detour_distance_km: float = Field(5.0, description="绕路距离阈值(km)")
+    stop_duration_seconds: int = Field(600, description="停车时长阈值(秒)")
+    door_event_count_threshold: int = Field(3, description="开门事件次数阈值")
+    door_event_window_seconds: int = Field(1800, description="开门事件统计窗口(秒)")
+
+
+class ThresholdRuleOut(BaseModel):
+    id: int
+    cargo_type: CargoType
+    max_temp_offset: float
+    continuous_overtemp_seconds: int
+    max_heat_rate_per_min: float
+    detour_distance_km: float
+    stop_duration_seconds: int
+    door_event_count_threshold: int
+    door_event_window_seconds: int
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class AlertOut(BaseModel):
+    id: str
+    waybill_id: str
+    license_plate: str
+    alert_level: AlertLevel
+    risk_cause: RiskCause
+    suggested_action: str
+    temp_reading: float
+    temp_zone_max: float
+    latitude: float | None
+    longitude: float | None
+    detail: str | None
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class AlertDistributeRequest(BaseModel):
+    alert_id: str
+    channels: list[DistributionChannel]
+    targets: dict[str, str]
+
+
+class AlertDistributionOut(BaseModel):
+    id: int
+    alert_id: str
+    channel: DistributionChannel
+    target: str
+    status: str
+    sent_at: datetime | None
+
+    model_config = {"from_attributes": True}
+
+
+class AlertWithDistributionOut(BaseModel):
+    alert: AlertOut
+    distributions: list[AlertDistributionOut]
+    affected_waybills: list[WaybillOut]
