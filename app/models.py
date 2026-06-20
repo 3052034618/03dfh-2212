@@ -173,3 +173,19 @@ class AlertDistribution(Base):
     target: Mapped[str] = mapped_column(String(200))
     status: Mapped[str] = mapped_column(String(20), default="pending")
     sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class AlertProcessLog(Base):
+    __tablename__ = "alert_process_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    alert_id: Mapped[str] = mapped_column(String(12), index=True)
+    from_status: Mapped[AlertProcessStatus | None] = mapped_column(
+        Enum(AlertProcessStatus), nullable=True
+    )
+    to_status: Mapped[AlertProcessStatus] = mapped_column(Enum(AlertProcessStatus))
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    processed_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now()
+    )

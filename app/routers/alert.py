@@ -1,12 +1,14 @@
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import func as sa_func
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models import (
     AlertDistribution,
     AlertLevel,
+    AlertProcessLog,
     AlertProcessStatus,
     AlertRecord,
     TelemetryRecord,
@@ -18,9 +20,11 @@ from app.schemas import (
     AlertDistributeRequest,
     AlertDistributionOut,
     AlertOut,
+    AlertProcessLogOut,
     AlertProcessUpdate,
     AlertWithDistributionOut,
     VehicleRiskOverview,
+    VehicleTodoItem,
     WaybillOut,
     WaybillRiskSummary,
 )
@@ -81,6 +85,13 @@ def get_alert_detail(alert_id: str, db: Session = Depends(get_db)):
         .all()
     )
 
+    process_logs = (
+        db.query(AlertProcessLog)
+        .filter(AlertProcessLog.alert_id == alert_id)
+        .order_by(AlertProcessLog.created_at.asc())
+        .all()
+    )
+
     current_waybill = (
         db.query(Waybill).filter(Waybill.id == alert.waybill_id).first()
     )
@@ -104,6 +115,7 @@ def get_alert_detail(alert_id: str, db: Session = Depends(get_db)):
                 WaybillOut.model_validate(wb) for wb in same_vehicle_in_transit
             ],
         ),
+        process_logs=[AlertProcessLogOut.model_validate(log) for log in process_logs],
     )
 
 
@@ -114,7 +126,20 @@ def update_alert_process(
     alert = db.query(AlertRecord).filter(AlertRecord.id == alert_id).first()
     if not alert:
         raise HTTPException(status_code=404, detail="预警记录不存在")
-    alert.process_status = body.process_status
+
+    old_status = alert.process_status
+    new_status = body.process_status
+
+    log = AlertProcessLog(
+        alert_id=alert_id,
+        from_status=old_status,
+        to_status=new_status,
+        note=body.process_note,
+        processed_by=body.processed_by,
+    )
+    db.add(log)
+
+    alert.process_status = new_status
     alert.process_note = body.process_note
     alert.processed_by = body.processed_by
     alert.processed_at = datetime.utcnow()
@@ -149,6 +174,18 @@ def distribute_alert(alert_id: str, body: AlertDistributeRequest, db: Session = 
 
 @router.get("/overview/vehicle/{license_plate}", response_model=VehicleRiskOverview)
 def get_vehicle_overview(license_plate: str, db: Session = Depends(get_db)):
+    return _build_vehicle_overview(license_plate, db)
+
+
+@router.get("/overview/waybill/{waybill_id}", response_model=VehicleRiskOverview)
+def get_vehicle_overview_by_waybill(waybill_id: str, db: Session = Depends(get_db)):
+    wb = db.query(Waybill).filter(Waybill.id == waybill_id).first()
+    if not wb:
+        raise HTTPException(status_code=404, detail="运单不存在")
+    return _build_vehicle_overview(wb.license_plate, db)
+
+
+def _build_vehicle_overview(license_plate: str, db: Session) -> VehicleRiskOverview:
     latest = (
         db.query(TelemetryRecord)
         .filter(TelemetryRecord.license_plate == license_plate)
@@ -201,6 +238,69 @@ def get_vehicle_overview(license_plate: str, db: Session = Depends(get_db)):
     )
 
 
+@router.get("/todo/vehicles", response_model=list[VehicleTodoItem])
+def get_vehicle_todo(
+    license_plate: str | None = None,
+    waybill_id: str | None = None,
+    alert_level: AlertLevel | None = None,
+    process_status: AlertProcessStatus | None = None,
+    db: Session = Depends(get_db),
+):
+    plate_set: set[str] | None = None
+
+    if waybill_id:
+        wbs = db.query(Waybill).filter(Waybill.id == waybill_id).all()
+        plate_set = {wb.license_plate for wb in wbs}
+        if not plate_set:
+            return []
+
+    alert_q = db.query(AlertRecord)
+    if license_plate:
+        alert_q = alert_q.filter(AlertRecord.license_plate == license_plate)
+    if plate_set is not None:
+        alert_q = alert_q.filter(AlertRecord.license_plate.in_(plate_set))
+    if alert_level:
+        alert_q = alert_q.filter(AlertRecord.alert_level == alert_level)
+    if process_status:
+        alert_q = alert_q.filter(AlertRecord.process_status == process_status)
+
+    matched_alerts = alert_q.order_by(AlertRecord.created_at.desc()).all()
+
+    vehicle_alerts: dict[str, list[AlertRecord]] = {}
+    for a in matched_alerts:
+        vehicle_alerts.setdefault(a.license_plate, []).append(a)
+
+    results = []
+    for plate, alerts in vehicle_alerts.items():
+        unclosed = [a for a in alerts if a.process_status != AlertProcessStatus.CLOSED]
+
+        most_urgent = None
+        if unclosed:
+            most_urgent = max(unclosed, key=lambda a: _LEVEL_RANK.get(a.alert_level, 0))
+        elif alerts:
+            most_urgent = alerts[0]
+
+        latest_telemetry = (
+            db.query(TelemetryRecord)
+            .filter(TelemetryRecord.license_plate == plate)
+            .order_by(TelemetryRecord.timestamp.desc())
+            .first()
+        )
+
+        results.append(
+            VehicleTodoItem(
+                license_plate=plate,
+                latest_temp=latest_telemetry.compartment_temp if latest_telemetry else None,
+                latest_temp_time=latest_telemetry.timestamp if latest_telemetry else None,
+                unclosed_alert_count=len(unclosed),
+                most_urgent_alert=AlertOut.model_validate(most_urgent) if most_urgent else None,
+            )
+        )
+
+    results.sort(key=lambda x: x.unclosed_alert_count, reverse=True)
+    return results
+
+
 @router.get("/summary/waybill/{waybill_id}", response_model=WaybillRiskSummary)
 def get_waybill_risk_summary(waybill_id: str, db: Session = Depends(get_db)):
     wb = db.query(Waybill).filter(Waybill.id == waybill_id).first()
@@ -218,17 +318,22 @@ def get_waybill_risk_summary(waybill_id: str, db: Session = Depends(get_db)):
     if latest:
         is_temp_abnormal = latest.compartment_temp > wb.temp_zone_max
 
-    all_alerts = (
+    unclosed_count = (
+        db.query(sa_func.count(AlertRecord.id))
+        .filter(
+            AlertRecord.waybill_id == waybill_id,
+            AlertRecord.process_status != AlertProcessStatus.CLOSED,
+        )
+        .scalar()
+    )
+
+    latest_alerts = (
         db.query(AlertRecord)
         .filter(AlertRecord.waybill_id == waybill_id)
         .order_by(AlertRecord.created_at.desc())
-        .limit(10)
+        .limit(5)
         .all()
     )
-
-    unclosed = [
-        a for a in all_alerts if a.process_status != AlertProcessStatus.CLOSED
-    ]
 
     return WaybillRiskSummary(
         waybill_id=wb.id,
@@ -238,7 +343,7 @@ def get_waybill_risk_summary(waybill_id: str, db: Session = Depends(get_db)):
         temp_zone_max=wb.temp_zone_max,
         latest_temp=latest.compartment_temp if latest else None,
         is_temp_abnormal=is_temp_abnormal,
-        has_unclosed_alert=len(unclosed) > 0,
-        unclosed_alert_count=len(unclosed),
-        latest_alerts=[AlertOut.model_validate(a) for a in all_alerts],
+        has_unclosed_alert=unclosed_count > 0,
+        unclosed_alert_count=unclosed_count,
+        latest_alerts=[AlertOut.model_validate(a) for a in latest_alerts],
     )

@@ -176,12 +176,25 @@ class AlertWithDistributionOut(BaseModel):
     alert: AlertOut
     distributions: list[AlertDistributionOut]
     affected_waybills: AffectedWaybills
+    process_logs: list["AlertProcessLogOut"] = Field(default_factory=list)
 
 
 class AlertProcessUpdate(BaseModel):
     process_status: AlertProcessStatus
     process_note: str | None = None
     processed_by: str | None = None
+
+
+class AlertProcessLogOut(BaseModel):
+    id: int
+    alert_id: str
+    from_status: AlertProcessStatus | None
+    to_status: AlertProcessStatus
+    note: str | None
+    processed_by: str | None
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
 
 
 class VehicleRiskOverview(BaseModel):
@@ -195,6 +208,14 @@ class VehicleRiskOverview(BaseModel):
     unhandled_alert_count: int
     unhandled_critical_count: int
     unhandled_warning_count: int
+
+
+class VehicleTodoItem(BaseModel):
+    license_plate: str
+    latest_temp: float | None = None
+    latest_temp_time: datetime | None = None
+    unclosed_alert_count: int
+    most_urgent_alert: AlertOut | None = None
 
 
 class WaybillRiskSummary(BaseModel):
