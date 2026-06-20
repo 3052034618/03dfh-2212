@@ -2,7 +2,7 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field, field_validator
 
-from app.models import AlertLevel, CargoType, DistributionChannel, RiskCause, WaybillStatus
+from app.models import AlertLevel, AlertProcessStatus, CargoType, DistributionChannel, RiskCause, WaybillStatus
 
 
 class RoutePoint(BaseModel):
@@ -79,6 +79,7 @@ class AlertSummary(BaseModel):
     latitude: float | None
     longitude: float | None
     detail: str | None
+    process_status: AlertProcessStatus
     created_at: datetime
     affected_waybill: WaybillOut | None = None
 
@@ -140,6 +141,10 @@ class AlertOut(BaseModel):
     latitude: float | None
     longitude: float | None
     detail: str | None
+    process_status: AlertProcessStatus
+    process_note: str | None
+    processed_at: datetime | None
+    processed_by: str | None
     created_at: datetime
 
     model_config = {"from_attributes": True}
@@ -171,3 +176,35 @@ class AlertWithDistributionOut(BaseModel):
     alert: AlertOut
     distributions: list[AlertDistributionOut]
     affected_waybills: AffectedWaybills
+
+
+class AlertProcessUpdate(BaseModel):
+    process_status: AlertProcessStatus
+    process_note: str | None = None
+    processed_by: str | None = None
+
+
+class VehicleRiskOverview(BaseModel):
+    license_plate: str
+    latest_latitude: float | None = None
+    latest_longitude: float | None = None
+    latest_temp: float | None = None
+    latest_temp_time: datetime | None = None
+    in_transit_waybill_count: int
+    highest_alert_level: AlertLevel | None = None
+    unhandled_alert_count: int
+    unhandled_critical_count: int
+    unhandled_warning_count: int
+
+
+class WaybillRiskSummary(BaseModel):
+    waybill_id: str
+    license_plate: str
+    cargo_type: CargoType
+    temp_zone_min: float
+    temp_zone_max: float
+    latest_temp: float | None = None
+    is_temp_abnormal: bool
+    has_unclosed_alert: bool
+    unclosed_alert_count: int
+    latest_alerts: list[AlertOut] = Field(default_factory=list)

@@ -51,6 +51,13 @@ class DistributionChannel(str, enum.Enum):
     CUSTOMER_SMS = "customer_sms"
 
 
+class AlertProcessStatus(str, enum.Enum):
+    PENDING = "pending"
+    ACKNOWLEDGED = "acknowledged"
+    PROCESSING = "processing"
+    CLOSED = "closed"
+
+
 class Waybill(Base):
     __tablename__ = "waybills"
 
@@ -146,6 +153,12 @@ class AlertRecord(Base):
     latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
     longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
     detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    process_status: Mapped[AlertProcessStatus] = mapped_column(
+        Enum(AlertProcessStatus), default=AlertProcessStatus.PENDING
+    )
+    process_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    processed_by: Mapped[str | None] = mapped_column(String(100), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now()
     )
